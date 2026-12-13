@@ -1,0 +1,103 @@
+name: ZWRT Cloud Build - SG350H (AdGuard Home)
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/sg350h-cloud-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sg350h-cloud-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build star_sg350h firmware
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /usr/lib/jvm || true
+          sudo docker image prune -a -f >/dev/null 2>&1 || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 \
+            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev \
+            lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd \
+            zlib1g-dev zstd
+
+      - name: Update & install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate .config (star_sg350h + AdGuard Home only)
+        run: |
+          printf 'CONFIG_TARGET_zte=y\nCONFIG_TARGET_zte_zx279133=y\nCONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y\nCONFIG_PACKAGE_adguardhome=y\nCONFIG_PACKAGE_luci-app-adguardhome=y\n' > .config
+          make defconfig
+          echo "=== Key config verification ==="
+          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y" .config || { echo "MISSING: device profile"; exit 1; }
+          grep -q "^CONFIG_PACKAGE_adguardhome=y" .config || { echo "MISSING: adguardhome"; exit 1; }
+          grep -q "^CONFIG_PACKAGE_luci-app-adguardhome=y" .config || { echo "WARN: luci-app-adguardhome not selected"; }
+          echo "[OK] star_sg350h + AdGuard Home config verified"
+
+      - name: Download all sources
+        run: |
+          make download -j$(nproc)
+          make download -j1 V=s
+          df -h /
+
+      - name: Build firmware
+        run: |
+          make -j$(nproc) || make -j1 V=s
+          df -h /
+
+      - name: List firmware output
+        run: |
+          echo "=== bin/targets/zte/zx279133/ ==="
+          ls -lh bin/targets/zte/zx279133/
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-star_sg350h-adguardhome
+          path: bin/targets/zte/zx279133/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create release with firmware images
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="sg350h-adguardhome-$(date +%Y%m%d)-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" \
+            --title "ZWRT star_sg350h (AdGuard Home) - $(date +%Y%m%d) build #${GITHUB_RUN_NUMBER}" \
+            --notes "自动云编译产物
+          - 机型: STAR SG350H (star_sg350h, ZX279133)
+          - 插件: AdGuard Home (adguardhome + luci-app-adguardhome)
+          - 产物: squashfs-sysupgrade.bin / initramfs.itb" \
+            --prerelease=false \
+            bin/targets/zte/zx279133/*sysupgrade*.bin \
+            bin/targets/zte/zx279133/*initramfs*.itb || \
+          echo "WARN: release creation failed, firmware is still available in artifacts"
